@@ -46,8 +46,8 @@ class WideLookupTest(unittest.TestCase):
             self.assertEqual(build(db, book, out),2)
             import eval_lookup128
             from unittest.mock import patch
-            for dense in (10**9, 1):            # the sparse path, then the whole bucket in memory
-                with patch.object(eval_lookup128, "DENSE_MIN_QUERIES", dense):
+            for dense in (10.0**9, 0.0):        # the sparse path, then the whole bucket in memory
+                with patch.object(eval_lookup128, "DENSE_QUERIES_PER_BLOCK", dense):
                     cp,src = WideEvalLookup(out).lookup([lo,lo,lo,lo+512,lo+512], [hi-1,hi,hi+1,hi+1,hi])
                 self.assertEqual(cp.tolist(),[0,-2000,MISSING,MISSING,MISSING])
                 self.assertEqual(src.tolist(),[CLOUD,TERMINAL,0,0,0])

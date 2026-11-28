@@ -48,21 +48,18 @@ def left_index(arr, sparse, q, step=SPARSE_STEP):
     lo_col, hi_col = arr["lo"], arr["hi"]
     qlo, qhi = np.asarray(q["lo"]), np.asarray(q["hi"])
     k = np.searchsorted(sparse, qlo, side="left")       # sparse[k-1] < qlo <= sparse[k]
-    # The leftmost i in [start, end) with lo_col[i] >= qlo (end if none), for every query at once: a
-    # binary search in numpy passes rather than a Python loop per query (28 Nov 2026: tens of millions
-    # of weak-stop lookups).
-    left = np.where(k == 0, 0, (k - 1) * step + 1).astype(np.int64)
-    right = np.minimum(k * step + 1, n).astype(np.int64)
-    while True:
-        active = left < right
-        if not active.any():
-            break
-        mid = (left + right) // 2
-        below = np.zeros(len(q), dtype=bool)
-        below[active] = lo_col[mid[active]] < qlo[active]
-        left = np.where(active & below, mid + 1, left)
-        right = np.where(active & ~below, mid, right)
-    out[:] = left
+    # One contiguous read per block the queries fall in, blocks in file order, each searched in memory:
+    # a search straight on the memory-mapped rows costs a few random page faults per query, which at
+    # millions of weak-stop queries dominated the lookup (28 Nov 2026).
+    order = np.argsort(k, kind="stable")
+    blocks, first = np.unique(k[order], return_index=True)
+    bounds = np.append(first, len(order))
+    for j, kj in enumerate(blocks.tolist()):
+        start = 0 if kj == 0 else (kj - 1) * step + 1
+        end = min(kj * step + 1, n)
+        members = order[bounds[j]:bounds[j + 1]]
+        segment = np.array(lo_col[start:end])
+        out[members] = start + np.searchsorted(segment, qlo[members], side="left")
     return _past_equal_lows(lo_col, hi_col, qlo, qhi, out)
 
 
@@ -91,10 +88,9 @@ def dense_left_index(arr, q):
     return _past_equal_lows(lo_col, hi_col, qlo, qhi, out)
 
 
-# A lookup reads a bucket file whole (sequentially, ~0.4 GB) once it asks this many keys of it: each
-# sparse query touches a few random pages of the memory-mapped file, which at tens of millions of
-# weak-stop queries is dominated by page faults (28 Nov 2026).
-DENSE_MIN_QUERIES = 20000
+# A lookup reads a bucket file whole (sequentially, ~0.4 GB) once it asks at least one key per sparse
+# block of it: by then left_index would read nearly every block anyway, one at a time.
+DENSE_QUERIES_PER_BLOCK = 1.0
 
 
 def keys(lo, hi):
@@ -173,8 +169,12 @@ class WideEvalLookup:
                 self.mapped[name] = arr
             arr = self.mapped[name]
             selected = np.flatnonzero(buckets == b)
-            if len(selected) >= DENSE_MIN_QUERIES:
-                arr = np.array(arr)                       # the whole bucket in memory, read once
+            if len(selected) >= DENSE_QUERIES_PER_BLOCK * len(arr) / SPARSE_STEP:
+                # the whole bucket in memory: one file read (~1.1 GB/s), not a copy out of the mapping
+                # (page faults, ~0.5 GB/s); the same verified file, checked as the mapping was
+                arr = np.load(self.root / name, allow_pickle=False)
+                if arr.dtype != self.row or len(arr) != self.files[name]["rows"]:
+                    raise ValueError(f"unexpected array layout in {name}")
                 index = dense_left_index(arr, q[selected])
             else:
                 if name not in self.sparse:
