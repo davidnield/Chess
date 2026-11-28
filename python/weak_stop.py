@@ -87,22 +87,30 @@ def _edges(con, path: str, keys: np.ndarray, name: str, positions=None, log=None
             by_bucket.setdefault(k["lo"] % 512, []).append(k)
         order = sorted(by_bucket)
         parts = []
-        # A fresh database with the caller's settings: the builder's connection carries everything
-        # its collection did, and DuckDB's native reader shares that buffer pool.
+        # A fresh database per batch, with the caller's settings. One database slows with every
+        # batch it reads (28 Nov 2026, 32-bucket batches of the weak pool: 10, 14, 19, 26, 35, 46 s
+        # on one connection; 10 s each on a new one), and the builder's carries all its collection.
         import duckdb
         threads, memory, temp = con.execute("SELECT current_setting('threads'), current_setting('memory_limit'), "
                                             "current_setting('temp_directory')").fetchone()
-        fresh = duckdb.connect()
-        fresh.execute(f"SET threads={int(threads)}; SET memory_limit='{memory}'")
-        if temp:
-            fresh.execute(f"SET temp_directory='{temp}'")
+
+        def fresh_db():
+            db = duckdb.connect()
+            db.execute(f"SET threads={int(threads)}; SET memory_limit='{memory}'")
+            if temp:
+                db.execute(f"SET temp_directory='{temp}'")
+            return db
         reader = KeyedParquet(path, "parent_hash")
         t0 = time.time()
         try:
             for i in range(0, len(order), WEAK_FETCH_BUCKETS):
                 ks = [k for b in order[i:i + WEAK_FETCH_BUCKETS] for k in by_bucket[b]]
-                rows = reader.fetch(fresh, ks, columns=("parent_hash", "child_hash", "total"),
-                                    native_share=WEAK_NATIVE_SHARE)
+                fresh = fresh_db()
+                try:
+                    rows = reader.fetch(fresh, ks, columns=("parent_hash", "child_hash", "total"),
+                                        native_share=WEAK_NATIVE_SHARE)
+                finally:
+                    fresh.close()
                 parts.append(rows.filter(pl.col("child_hash").is_not_null())
                              .group_by(pl.col("parent_hash").alias("parent"), pl.col("child_hash").alias("child"))
                              .agg(pl.col("total").sum().alias("n")))
@@ -116,7 +124,6 @@ def _edges(con, path: str, keys: np.ndarray, name: str, positions=None, log=None
             close = getattr(reader, "close", None)
             if close:
                 close()
-            fresh.close()
         df = (pl.concat(parts) if parts else
               pl.DataFrame(schema={"parent": PAIR, "child": PAIR, "n": pl.Int64}))
         df = df.with_columns(pl.col("n").cast(pl.Float64)).sort("parent", "child")
