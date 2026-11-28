@@ -33,6 +33,7 @@ under `min_share` are dropped and the rest renormalised.
 from __future__ import annotations
 
 import math
+import time
 from collections import Counter
 
 import numpy as np
@@ -66,7 +67,7 @@ def uniform_score(cp_us):
 EVAL_CLIP = 1000          # fit_eval_curve.CLIP: the fitted curves' cp domain
 
 
-def _edges(con, path: str, keys: np.ndarray, name: str, positions=None) -> pl.DataFrame:
+def _edges(con, path: str, keys: np.ndarray, name: str, positions=None, log=None) -> pl.DataFrame:
     """(parent, child, n) for every recorded move out of `keys`, summed over rows."""
     if not len(keys):
         return pl.DataFrame(schema={"parent": pl.Int64, "child": pl.Int64, "n": pl.Float64})
@@ -86,21 +87,36 @@ def _edges(con, path: str, keys: np.ndarray, name: str, positions=None) -> pl.Da
             by_bucket.setdefault(k["lo"] % 512, []).append(k)
         order = sorted(by_bucket)
         parts = []
+        # A fresh database with the caller's settings: the builder's connection carries everything
+        # its collection did, and DuckDB's native reader shares that buffer pool.
+        import duckdb
+        threads, memory, temp = con.execute("SELECT current_setting('threads'), current_setting('memory_limit'), "
+                                            "current_setting('temp_directory')").fetchone()
+        fresh = duckdb.connect()
+        fresh.execute(f"SET threads={int(threads)}; SET memory_limit='{memory}'")
+        if temp:
+            fresh.execute(f"SET temp_directory='{temp}'")
         reader = KeyedParquet(path, "parent_hash")
+        t0 = time.time()
         try:
             for i in range(0, len(order), WEAK_FETCH_BUCKETS):
                 ks = [k for b in order[i:i + WEAK_FETCH_BUCKETS] for k in by_bucket[b]]
-                rows = reader.fetch(con, ks, columns=("parent_hash", "child_hash", "total"),
+                rows = reader.fetch(fresh, ks, columns=("parent_hash", "child_hash", "total"),
                                     native_share=WEAK_NATIVE_SHARE)
                 parts.append(rows.filter(pl.col("child_hash").is_not_null())
                              .group_by(pl.col("parent_hash").alias("parent"), pl.col("child_hash").alias("child"))
                              .agg(pl.col("total").sum().alias("n")))
                 del rows
                 _release()
+                if log is not None:
+                    done = min(i + WEAK_FETCH_BUCKETS, len(order))
+                    log(f"    {name}: {done}/{len(order)} buckets, {len(ks):,} keys in the last batch, "
+                        f"{time.time() - t0:,.0f}s")
         finally:
             close = getattr(reader, "close", None)
             if close:
                 close()
+            fresh.close()
         df = (pl.concat(parts) if parts else
               pl.DataFrame(schema={"parent": PAIR, "child": PAIR, "n": pl.Int64}))
         df = df.with_columns(pl.col("n").cast(pl.Float64)).sort("parent", "child")
@@ -182,7 +198,7 @@ def weak_stop_values(con, x_hashes, y_hashes, *, pool: str, weak_pool: str,
     pool, weak_pool = pool.replace("\\", "/"), weak_pool.replace("\\", "/")
     y = np.unique(np.asarray(list(y_hashes), dtype=np.int64))
     # R(y) needs W at y's replies, so those join the x set first
-    py = _shares(_edges(con, pool, y, "_ky", positions), min_share)
+    py = _shares(_edges(con, pool, y, "_ky", positions, log), min_share)
     x = np.unique(np.concatenate([np.asarray(list(x_hashes), dtype=np.int64),
                                   py["child"].to_numpy() if py.height else
                                   np.empty(0, np.int64)]))
@@ -195,19 +211,19 @@ def weak_stop_values(con, x_hashes, y_hashes, *, pool: str, weak_pool: str,
             f"their engine eval")
 
     # our moves: the weak pool where it has >= min_weak games, else the main pool
-    qw = _edges(con, weak_pool, x, "_kxw", positions)
+    qw = _edges(con, weak_pool, x, "_kxw", positions, log)
     wt = qw.group_by("parent").agg(pl.col("n").sum().alias("tot"))
     ok = set(wt.filter(pl.col("tot") >= min_weak)["parent"].to_list())
     counts["x_weak"] = len(ok)
     fb = np.array([h for h in x.tolist() if h not in ok], dtype=np.int64)
     counts["x_fallback_pool"] = len(fb)
     q = pl.concat([qw.filter(pl.col("parent").is_in(list(ok))),
-                   _edges(con, pool, fb, "_kxp", positions)])
+                   _edges(con, pool, fb, "_kxp", positions, log)])
     q = _shares(q, min_share)
 
     # their replies after each of our moves, then the engine
     m = q["child"].unique().to_numpy() if q.height else np.empty(0, np.int64)
-    pr = _shares(_edges(con, pool, m, "_km", positions), min_share)
+    pr = _shares(_edges(con, pool, m, "_km", positions, log), min_share)
     if pr.height:
         pr = pr.with_columns(pl.Series("e", evals(pr["child"].to_numpy())))
         r1 = (pr.filter(pl.col("e").is_not_nan())
