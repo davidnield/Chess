@@ -39,10 +39,23 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
+from consumer_keys import PAIR
 from duck_compat import duck_pl
 from stage3_backwards_induction import LICHESS_CP_SCALE
 
 MISSING = -32768
+# A manifest fetch reads this many buckets at a time (one thread each, up to CHESS_FETCH_THREADS) and
+# reduces them before reading more, so memory follows a batch, not the request.
+WEAK_FETCH_BUCKETS = 32
+# ... and uses DuckDB's native reader on a file once half its row groups are selected (a stop-position
+# request selects ~99% of every adult bucket's groups: 0.5 s a bucket native, 5 s through Python).
+WEAK_NATIVE_SHARE = 0.5
+
+
+def _release():
+    import gc
+    gc.collect()
+    pa.default_memory_pool().release_unused()
 
 
 def uniform_score(cp_us):
@@ -64,17 +77,33 @@ def _edges(con, path: str, keys: np.ndarray, name: str, positions=None) -> pl.Da
             raise ValueError(f"{path}: a pool manifest needs full-key positions")
         from sweep.keyed_parquet import KeyedParquet
         requested = positions.external(pl.Series("h", np.unique(keys), dtype=pl.Int64)).to_list()
+        # Bucket batches, each reduced to (parent, child, n) before the next is read: a parent's rows
+        # all lie in its own bucket, so the sums are the whole request's. Only the three columns the
+        # model reads, through DuckDB's own reader wherever most of a file is selected (27-28 Nov
+        # 2026: the full-row Python-batch path held 31 GB and ran ~1 core for 4.7 h on one fetch).
+        by_bucket: dict[int, list] = {}
+        for k in requested:
+            by_bucket.setdefault(k["lo"] % 512, []).append(k)
+        order = sorted(by_bucket)
+        parts = []
         reader = KeyedParquet(path, "parent_hash")
         try:
-            rows = reader.fetch(con, requested)
+            for i in range(0, len(order), WEAK_FETCH_BUCKETS):
+                ks = [k for b in order[i:i + WEAK_FETCH_BUCKETS] for k in by_bucket[b]]
+                rows = reader.fetch(con, ks, columns=("parent_hash", "child_hash", "total"),
+                                    native_share=WEAK_NATIVE_SHARE)
+                parts.append(rows.filter(pl.col("child_hash").is_not_null())
+                             .group_by(pl.col("parent_hash").alias("parent"), pl.col("child_hash").alias("child"))
+                             .agg(pl.col("total").sum().alias("n")))
+                del rows
+                _release()
         finally:
             close = getattr(reader, "close", None)
             if close:
                 close()
-        df = (rows.filter(pl.col("child_hash").is_not_null())
-              .group_by(pl.col("parent_hash").alias("parent"), pl.col("child_hash").alias("child"))
-              .agg(pl.col("total").sum().cast(pl.Float64).alias("n"))
-              .sort("parent", "child"))
+        df = (pl.concat(parts) if parts else
+              pl.DataFrame(schema={"parent": PAIR, "child": PAIR, "n": pl.Int64}))
+        df = df.with_columns(pl.col("n").cast(pl.Float64)).sort("parent", "child")
         return positions.encode(df, "parent", "child")
     if positions is None:
         con.register(name, pa.table({"h": pa.array(np.unique(keys), pa.int64())}))
@@ -141,9 +170,13 @@ class EvalSource:
 
 def weak_stop_values(con, x_hashes, y_hashes, *, pool: str, weak_pool: str,
                      evals: EvalSource, min_weak: float = 20.0,
-                     min_share: float = 0.01, log=print, positions=None
+                     min_share: float = 0.01, log=print, positions=None, engine_only=None
                      ) -> tuple[dict[int, float], dict[int, float], Counter]:
     """W for our-turn positions `x_hashes`, R for opponent-turn `y_hashes`.
+    engine_only: our-turn positions valued at their engine eval E(x) without walking a weak move
+    (no entry where there is no eval, as when a walk finds nothing): the builder's
+    --weak-stop-unrecorded engine passes the positions reached only by opponent replies the outcome
+    pool never recorded. None (the default) walks every position, exactly as before.
     Returns (W, R, counts)."""
     counts: Counter = Counter()
     pool, weak_pool = pool.replace("\\", "/"), weak_pool.replace("\\", "/")
@@ -154,6 +187,12 @@ def weak_stop_values(con, x_hashes, y_hashes, *, pool: str, weak_pool: str,
                                   py["child"].to_numpy() if py.height else
                                   np.empty(0, np.int64)]))
     log(f"  weak stop: {len(x):,} our-turn and {len(y):,} opponent-turn positions")
+    unrecorded = np.empty(0, np.int64)
+    if engine_only is not None:
+        held = np.isin(x, np.asarray(engine_only, dtype=np.int64))
+        x, unrecorded = x[~held], x[held]
+        log(f"  weak stop: {len(unrecorded):,} of them reached only by unrecorded replies, valued at "
+            f"their engine eval")
 
     # our moves: the weak pool where it has >= min_weak games, else the main pool
     qw = _edges(con, weak_pool, x, "_kxw", positions)
@@ -196,6 +235,14 @@ def weak_stop_values(con, x_hashes, y_hashes, *, pool: str, weak_pool: str,
                 counts["x_engine_only"] += 1
             else:
                 counts["x_none"] += 1
+    if engine_only is not None:
+        counts["x_unrecorded_engine"] = counts["x_unrecorded_none"] = 0
+        for h, e in zip(unrecorded.tolist(), evals(unrecorded).tolist() if len(unrecorded) else []):
+            if math.isnan(e):
+                counts["x_unrecorded_none"] += 1
+            else:
+                W[h] = e
+                counts["x_unrecorded_engine"] += 1
 
     # R(y): their reply, then W
     R: dict[int, float] = {}

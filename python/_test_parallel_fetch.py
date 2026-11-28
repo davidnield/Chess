@@ -85,16 +85,49 @@ class ParallelFetch(unittest.TestCase):
             wanted = {(k["lo"], k["hi"]) for k in keys}
             self.assertEqual(got.height, sum((r["parent_hash"]["lo"], r["parent_hash"]["hi"]) in wanted for r in data))
 
+    def projected(self, path, keys, columns):
+        """fetch(columns=...) under every reader path equals the full fetch's columns, as row sets."""
+        with duckdb.connect() as db:
+            r = KeyedParquet(path, "parent_hash")
+            full = r.fetch(db, keys).select(list(columns)).sort(list(columns))
+            for share in (0.0, 0.5, 1.0, 2.0):       # always native ... never native
+                for threads in (1, 8):
+                    with patch.object(kp, "FETCH_THREADS", threads):
+                        got = r.fetch(db, keys, columns=columns, native_share=share)
+                    self.assertEqual(got.columns, list(columns))
+                    self.assertTrue(got.sort(list(columns)).equals(full), (share, threads))
+            empty = r.fetch(db, [dict(lo=12345, hi=6789)], columns=columns)
+            self.assertEqual((empty.height, empty.columns), (0, list(columns)))
+            r.close()
+        self.assertGreater(full.height, 0)
+
+    def test_projection_partitioned_pool(self):
+        data = rows()
+        with tempfile.TemporaryDirectory() as td:
+            edges, _, _, _ = pti.published_fixture(Path(td) / "pub", data)
+            self.projected(edges, [r["parent_hash"] for r in data][::3], ("parent_hash", "child_hash", "total"))
+
+    def test_projection_count_pool(self):
+        data = rows()
+        frame = pl.DataFrame([dict(parent_hash=r["parent_hash"], child_hash=r["child_hash"], move_san=r["move_san"],
+                                   ply=1, **{c: (r[c] if c in r else 0) for c in SUMS}) for r in data])
+        with tempfile.TemporaryDirectory() as td:
+            path = cpt.compact_fixture(Path(td) / "pool", frame, dict(key_bits=128, min_games=1, max_ply=30))
+            keys = [r["parent_hash"] for r in data][::3]
+            self.projected(path, keys, ("parent_hash", "child_hash", "total"))
+            self.projected(path, keys, ("child_hash", "total"))      # child derived without asking for the parent
+            self.projected(path, keys, ("parent_hash", "white_wins"))
+
     def test_a_failing_bucket_still_fails_in_parallel(self):
         data = rows()
         with tempfile.TemporaryDirectory() as td:
             edges, _, _, _ = pti.published_fixture(Path(td) / "pub", data)
             keys = [r["parent_hash"] for r in data]
             real = KeyedParquet.fetch
-            def broken(self, db, ks):
+            def broken(self, db, ks, *args, **kwargs):
                 if self.partitioned is None and self.path.endswith("b007.edges.parquet"):
                     raise ValueError("simulated read failure")
-                return real(self, db, ks)
+                return real(self, db, ks, *args, **kwargs)
             with patch.object(kp, "FETCH_THREADS", 8), patch.object(KeyedParquet, "fetch", broken), \
                  duckdb.connect() as db:
                 r = KeyedParquet(edges, "parent_hash")

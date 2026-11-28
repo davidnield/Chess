@@ -71,7 +71,7 @@ class PartitionedPoolReader:
         self.stats=dict(queries=0,total_groups=0,selected_groups=0,selected_rows=0,
                        selected_compressed_bytes=0,total_compressed_bytes=0,unpruned_queries=0)
 
-    def fetch(self, db, keys):
+    def fetch(self, db, keys, columns=None, native_share=1.0):
         from .keyed_parquet import KeyedParquet, run_parallel, FETCH_THREADS
         if file_sha(self.root/'publication.json') != self.publication_sha or file_sha(self.path) != self.manifest_sha:
             raise ValueError('outcome publication changed while open')
@@ -103,7 +103,7 @@ class PartitionedPoolReader:
                 b,ks,p,_=item
                 def run(cursor):
                     reader=KeyedParquet(p,self.column)
-                    try:return reader.fetch(cursor,ks),dict(reader.stats)
+                    try:return reader.fetch(cursor,ks,columns,native_share),dict(reader.stats)
                     finally:reader.close()
                 return run
             results=run_parallel(db,[job(i) for i in items])
@@ -114,7 +114,7 @@ class PartitionedPoolReader:
                     if len(self.open)>=8:self.open.popitem(last=False)[1].close()
                     self.open[b]=KeyedParquet(p,self.column)
                 reader=self.open[b]; self.open.move_to_end(b)
-                before=dict(reader.stats); frame=reader.fetch(db,ks)
+                before=dict(reader.stats); frame=reader.fetch(db,ks,columns,native_share)
                 results.append((frame,{n:v-before[n] for n,v in reader.stats.items()}))
         for (b,ks,p,stamp),(frame,delta) in zip(items,results):
             frames.append(frame)
@@ -123,8 +123,9 @@ class PartitionedPoolReader:
             if (after.st_size,after.st_mtime_ns)!=stamp:raise ValueError('outcome bucket changed during read')
         if frames:return pl.concat(frames)
         import pool_from_book as pool
-        columns=pool.POOL_SCHEMA if self.column=='parent_hash' else pool.AUX_SCHEMA
-        return pl.from_arrow(pool._arrow_schema(pool.output_schema(columns,True)).empty_table())
+        schema=pool.POOL_SCHEMA if self.column=='parent_hash' else pool.AUX_SCHEMA
+        empty=pool._arrow_schema(pool.output_schema(schema,True)).empty_table()
+        return pl.from_arrow(empty if columns is None else empty.select(list(columns)))
 
     def close(self):
         for r in self.open.values():r.close()

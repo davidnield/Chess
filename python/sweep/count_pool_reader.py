@@ -17,15 +17,18 @@ def _verify(items):
         raise ValueError("count range hash changed") from exc
 
 
-def _children(db, frame):
+def _children(db, frame, columns=None):
     # DuckDB applies the same signed bitwise XOR as the explorer reader.
+    if columns is not None and "child_hash" not in columns:
+        return frame.select(list(columns))
     db.register("compact_counts",frame.to_arrow())
     try:
         from .keyed_parquet import _owned
-        return pl.from_arrow(_owned(db.execute("SELECT * EXCLUDE(move_xor_lo,move_xor_hi), "
+        out=pl.from_arrow(_owned(db.execute("SELECT * EXCLUDE(move_xor_lo,move_xor_hi), "
             "struct_pack(lo:=xor(parent_hash.lo,move_xor_lo),hi:=xor(parent_hash.hi,move_xor_hi)) "
             "AS child_hash FROM compact_counts").to_arrow_table()))
     finally:db.unregister("compact_counts")
+    return out if columns is None else out.select(list(columns))
 
 
 class CountPoolReader:
@@ -52,8 +55,14 @@ class CountPoolReader:
         self.stats=dict(queries=0,total_groups=0,selected_groups=0,selected_rows=0,
             selected_compressed_bytes=0,total_compressed_bytes=0,unpruned_queries=0)
 
-    def fetch(self,db,keys):
+    def fetch(self,db,keys,columns=None,native_share=1.0):
+        """columns: output columns (default all); child_hash is derived, so asking for it reads the
+        move XOR halves in its place."""
         from .keyed_parquet import KeyedParquet, run_parallel, FETCH_THREADS
+        read=None
+        if columns is not None:
+            extra=["parent_hash","move_xor_lo","move_xor_hi"] if "child_hash" in columns else []
+            read=list(dict.fromkeys([c for c in columns if c!="child_hash"]+extra))
         grouped={};width=(1<<64)//self.parts
         for k in keys:
             key=(k["lo"]%512,(k["lo"]+(1<<63))//width)
@@ -81,7 +90,7 @@ class CountPoolReader:
                 key,ks,path=item
                 def run(cursor):
                     reader=KeyedParquet(path,self.column)
-                    try:return _children(cursor,reader.fetch(cursor,ks)),dict(reader.stats)
+                    try:return _children(cursor,reader.fetch(cursor,ks,read,native_share),columns),dict(reader.stats)
                     finally:reader.close()
                 return run
             results=run_parallel(db,[job(i) for i in items])
@@ -92,14 +101,15 @@ class CountPoolReader:
                     if len(self.open)>=8:self.open.popitem(last=False)[1].close()
                     self.open[key]=KeyedParquet(path,self.column)
                 reader=self.open[key];self.open.move_to_end(key)
-                before=dict(reader.stats);frame=reader.fetch(db,ks)
-                results.append((_children(db,frame),{n:v-before[n] for n,v in reader.stats.items()}))
+                before=dict(reader.stats);frame=reader.fetch(db,ks,read,native_share)
+                results.append((_children(db,frame,columns),{n:v-before[n] for n,v in reader.stats.items()}))
         for frame,delta in results:
             for n,v in delta.items():self.stats[n]+=v
             frames.append(frame)
         if frames:return pl.concat(frames)
-        return pl.DataFrame(schema=dict(parent_hash=PAIR,move_san=pl.String,ply=pl.Int32,
+        empty=pl.DataFrame(schema=dict(parent_hash=PAIR,move_san=pl.String,ply=pl.Int32,
             **{c:pl.Int64 for c in SUMS},child_hash=PAIR))
+        return empty if columns is None else empty.select(list(columns))
 
     def close(self):
         for reader in self.open.values():reader.close()

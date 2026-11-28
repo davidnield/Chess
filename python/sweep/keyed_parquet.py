@@ -86,29 +86,40 @@ class KeyedParquet:
             if j<len(lows) and lows[j]<=high:result.append(i)
         return result
 
-    def fetch(self,db,keys):
-        if self.partitioned is not None:return self.partitioned.fetch(db,keys)
+    def fetch(self,db,keys,columns=None,native_share=1.0):
+        """Rows whose key column is one of `keys`. columns: the output columns (default every column,
+        as before); the key column need not be among them. native_share: read the whole file with
+        DuckDB's own reader once at least this share of its row groups is selected, instead of
+        streaming the selected groups through Python batches (one thread at a time under the GIL; the
+        semi join is the same, so the same rows). 1.0, the default, keeps the native reader for
+        requests that select every group, as before."""
+        if self.partitioned is not None:
+            return self.partitioned.fetch(db,keys,columns=columns,native_share=native_share)
         keys=list(keys);groups=self.select_groups(keys)
         self.stats["queries"]+=1;self.stats["total_groups"]+=len(self.groups)
         self.stats["selected_groups"]+=len(groups)
         self.stats["selected_rows"]+=sum(self.groups[i][1] for i in groups)
         self.stats["selected_compressed_bytes"]+=sum(self.groups[i][2] for i in groups)
         self.stats["total_compressed_bytes"]+=sum(g[2] for g in self.groups)
+        out="s.*" if columns is None else ", ".join(f"s.{c}" for c in columns)
         if not groups:
-            return pl.from_arrow(self.reader.schema_arrow.empty_table())
+            empty=self.reader.schema_arrow.empty_table()
+            return pl.from_arrow(empty if columns is None else empty.select(list(columns)))
         db.register("selective_keys",pl.DataFrame({"h":keys},schema={"h":PAIR}).to_arrow())
         batch=None
         try:
-            if len(groups)==len(self.groups):
+            if len(groups)>=native_share*len(self.groups):
                 # For tiny files or broad requests the native reader avoids Arrow overhead.
                 self.stats["unpruned_queries"]+=1
-                return pl.from_arrow(_owned(db.execute(f"SELECT s.* FROM read_parquet(?) s "
+                return pl.from_arrow(_owned(db.execute(f"SELECT {out} FROM read_parquet(?) s "
                      f"SEMI JOIN selective_keys k ON s.{self.column}=k.h",[self.path]).to_arrow_table()))
             import pyarrow as pa
-            batch=pa.RecordBatchReader.from_batches(self.reader.schema_arrow,
-                     self.reader.iter_batches(batch_size=65536,row_groups=groups,use_threads=False))
+            read=None if columns is None else list(dict.fromkeys([self.column,*columns]))
+            schema=self.reader.schema_arrow if read is None else pa.schema([self.reader.schema_arrow.field(c) for c in read])
+            batch=pa.RecordBatchReader.from_batches(schema,
+                     self.reader.iter_batches(batch_size=65536,row_groups=groups,columns=read,use_threads=False))
             db.register("selective_rows",batch)
-            return pl.from_arrow(_owned(db.execute(f"SELECT s.* FROM selective_rows s "
+            return pl.from_arrow(_owned(db.execute(f"SELECT {out} FROM selective_rows s "
                      f"SEMI JOIN selective_keys k ON s.{self.column}=k.h").to_arrow_table()))
         finally:
             if batch is not None:db.unregister("selective_rows");batch.close()

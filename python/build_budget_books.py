@@ -583,6 +583,11 @@ def main() -> int:
     ap.add_argument("--weak-min-games", type=float, default=20.0,
                     help="Below this many weak-pool games at a position, our move "
                          "frequencies fall back to the main pool's (default 20).")
+    ap.add_argument("--weak-stop-unrecorded", choices=("walk", "engine"), default="walk",
+                    help="Our-turn stop positions reached only by opponent replies the outcome pool "
+                         "never recorded there (an opponent policy's added replies): 'walk' plays a "
+                         "weak move after them like every other stop position (default, as before); "
+                         "'engine' values them at their engine eval (David, 2026-11-28).")
     ap.add_argument("--polish", action="store_true",
                     help="--method dp: polish the curve engine's book to the same budget "
                          "(budget_core.polish_book, the coordinate ascent of --price-dag-mode "
@@ -678,6 +683,8 @@ def main() -> int:
             ap.error("corrected continuation needs full keys, explicit eval binding and a live opponent provider")
         if any((a.sampled_stop,a.sampled_other,a.dump_stop_positions,a.dump_other_positions,a.dump_engine_targets)):
             ap.error("legacy sample/dump paths are not compatible with the corrected continuation contract")
+        if a.weak_stop_unrecorded != "walk":
+            ap.error("--weak-stop-unrecorded is a legacy weak-stop option; the corrected continuation has its own")
     study_fields = (a.optimizer_study_config, a.optimizer_study_receipts, a.optimizer_study_out)
     study_config = study_receipts = None
     if any(study_fields):
@@ -1101,6 +1108,18 @@ def main() -> int:
             model_only = dict(edges=0, edges_without_eval=0, share_sum=0.0, share_sum_without_eval=0.0)
         log(f"  model-only opponent replies: {model_only['edges']:,} edges, "
             f"{model_only['edges_without_eval']:,} without a child eval")
+    unrecorded_children = None
+    if a.weak_stop_unrecorded == "engine":
+        # Positions entered only through a reply the outcome pool never recorded at that parent; one
+        # also reached by a recorded edge of the graph keeps its walk.
+        if "additional_reply" not in edf.columns:
+            log("FATAL: --weak-stop-unrecorded engine needs an opponent policy (--opponent-policy-config)")
+            return 1
+        added = edf["additional_reply"].fill_null(False)
+        ch = edf["child_hash"].cast(pl.Int64)
+        unrecorded_children = np.setdiff1d(ch.filter(added).drop_nulls().unique().to_numpy(),
+                                           ch.filter(~added).drop_nulls().unique().to_numpy())
+        log(f"  {len(unrecorded_children):,} positions reached only by unrecorded opponent replies")
     fi = budget_rs.frame_inputs(edf, rep_moves=rep_moves, engine_moves=engine_moves,
                                 excluded=excluded, verified=verified_at, strict_source=True,
                                 aux_frame=aux_frame, keys=keys)
@@ -1304,7 +1323,8 @@ def main() -> int:
             W, R, wc = weak_stop_values(con, xs, ys, pool=stats, weak_pool=a.weak_pool,
                                         evals=EvalSource(our_white, lookup=keys.scores if keys else None, overrides=verified_cp),
                                         min_weak=a.weak_min_games,
-                                        min_share=WEAK_MIN_SHARE, log=log, positions=keys)
+                                        min_share=WEAK_MIN_SHARE, log=log, positions=keys,
+                                        engine_only=unrecorded_children)
         if a.dump_stop_positions or a.sampled_stop:
             info = ss.stop_positions_rs(rsg, g)
             dump_key = ss.recipe_key(a.perspective, a.max_ply + 1, stats, a.min_games, a.share_floor,
@@ -1646,6 +1666,7 @@ def main() -> int:
                 "meaning": "weight applies only where empirical/engine fallback blend remains active"},
             "weak_pool": a.weak_pool, "weak_min_games": a.weak_min_games,
             "weak_min_share": WEAK_MIN_SHARE, "weak_counts": stop_counts,
+            **({"weak_stop_unrecorded": "engine"} if a.weak_stop_unrecorded == "engine" else {}),
             "source_rep": str(a.rep), "source_meta": src_meta,
             "stats": str(a.stats), "aux_stats": aux_path,
             "subgraph_nodes": len(g.our) + len(g.opp),

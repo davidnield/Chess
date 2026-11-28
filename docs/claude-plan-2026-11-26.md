@@ -77,6 +77,38 @@ him get there and stay effective once he does. He prefers advantages that are ea
      - Single-file inputs take the old query unchanged.
    - It also reports the OTB-weight distribution over the pilot graph's opponent reach (review F3) and real cost
      numbers.
+   - **Setup, 27 Nov evening:** `D:\chess\black-source-pilot-20261128` (`make_pilot.py`, `run_pilot.bat`,
+     `wait_then_pilot.ps1`). Every input except the all-ratings pool passes its checks, and with the adult pool
+     standing in for it the coordinator's preflight accepts both arms (cdb2 `32d7e045…`, score334 `7dc6705f…`).
+   - **What the budget-100 smoke builds on the real inputs found** (each fixed, tested and committed):
+     - Every reader of a pool or a bound eval lookup hashed each file again, one at a time: ~2 h per build.
+       Now once per process on 8 threads (177fc5c). David approved an opt-in receipt mode for the sweep:
+       hash once, then trust size, mtime and file ID, with 1% re-hashed at random and a full `--check` before
+       acceptance reports. All pilot inputs but the all-ratings pool were warmed on 27 Nov (1.84 TB, all
+       matching).
+     - `np.searchsorted` on the memory-mapped two-field eval arrays took 0.75 s a call, 77% of collection
+       time. A sparse per-bucket index gives the same answer in 0.003 s (b5c5a3c).
+     - A few rows fetched from a pool kept alive the whole batches DuckDB scanned them from, ~100 MB per
+       bucket: the smoke build reached 157 GB of commit at collection level 7 before I stopped it. Results
+       are now copied into owned buffers; the same build stays under 3 GB (5027b0b).
+     - Pool buckets were read one at a time; now 8 at once, one DuckDB cursor each (790d472, 3.8×).
+     - **The weak stop** (28 Nov). The ply-10 smoke graph had 1.2M stop positions, 722k of them reached only
+       by replies the policy adds (otb-ensemble-v2 gives every legal reply a probability). Its first two
+       fetches took 9 and 11 min. The third, our weak moves' replies, ran 4.7 h at ~1 core and 31 GB
+       before I stopped it.
+       - The cause was the reader, not the replies nobody played. Each bucket streamed every column
+         (EPD strings included) through Python batches, so 8 threads queued on the GIL.
+       - Now the weak stop asks for three columns through DuckDB's own reader once half a file's row
+         groups are selected, and reduces 32 buckets at a time: 0.5 s a bucket instead of 5–6 s, with
+         memory bounded by a batch. The values are identical (`_test_weak_stop_manifests`,
+         `_test_parallel_fetch`).
+       - David approved (28 Nov) `--weak-stop-unrecorded engine`, default `walk`. It values the positions
+         reached only by replies the outcome pool never recorded at that parent at their engine eval,
+         instead of walking a weak move after them. Positions with no eval get no entry, as when a walk
+         finds nothing.
+         - "Never recorded" is the graph's `additional_reply`: unseen in the adult pool, which a weaker
+           population may still have played. The graph does not keep per-source counts per move.
+         - Off, the pilot is the design already accepted. Use it only if the fetch fix is not enough.
 4. **F4, prototyped on that real Black graph:** unexpanded W/R children valued at their engine eval with a
    calibrated error band ([0, 1] only with no eval), and paired difference bounds for top candidates. Measure the
    unresolved mass before building the global budget in Rust.
