@@ -44,9 +44,13 @@ class WideLookupTest(unittest.TestCase):
             pq.write_table(pa.table({"bucket":[b],"rows":[2],"sha256":[sha(source)]}),db / "_manifest.parquet")
             self.assertEqual(build(db, book, out),2)
             self.assertEqual(build(db, book, out),2)
-            cp,src = WideEvalLookup(out).lookup([lo,lo,lo,lo+512,lo+512], [hi-1,hi,hi+1,hi+1,hi])
-            self.assertEqual(cp.tolist(),[0,-2000,MISSING,MISSING,MISSING])
-            self.assertEqual(src.tolist(),[CLOUD,TERMINAL,0,0,0])
+            import eval_lookup128
+            from unittest.mock import patch
+            for dense in (10**9, 1):            # the sparse path, then the whole bucket in memory
+                with patch.object(eval_lookup128, "DENSE_MIN_QUERIES", dense):
+                    cp,src = WideEvalLookup(out).lookup([lo,lo,lo,lo+512,lo+512], [hi-1,hi,hi+1,hi+1,hi])
+                self.assertEqual(cp.tolist(),[0,-2000,MISSING,MISSING,MISSING])
+                self.assertEqual(src.tolist(),[CLOUD,TERMINAL,0,0,0])
             without = root / "raw"
             self.assertEqual(build(db,book,without,terminal=False),2)
             cp,src = WideEvalLookup(without).lookup([lo,lo], [hi,hi+1])
@@ -73,7 +77,7 @@ class SparseSearchTest(unittest.TestCase):
     """left_index equals np.searchsorted on the (lo, hi) view, whatever the array and queries."""
     def test_equals_searchsorted(self):
         import numpy as np
-        from eval_lookup128 import ROW, sparse_index, left_index
+        from eval_lookup128 import ROW, dense_left_index, sparse_index, left_index
         rng = np.random.default_rng(20261127)
         for trial in range(300):
             n = int(rng.integers(0, 400))
@@ -91,6 +95,7 @@ class SparseSearchTest(unittest.TestCase):
             want = np.searchsorted(arr[["lo", "hi"]], q)
             got = left_index(arr, sparse_index(arr, step), q, step)
             self.assertEqual(got.tolist(), want.tolist(), (trial, n, step))
+            self.assertEqual(dense_left_index(arr, q).tolist(), want.tolist(), (trial, n))
 
 
 if __name__ == "__main__":

@@ -46,18 +46,55 @@ def left_index(arr, sparse, q, step=SPARSE_STEP):
         out[:] = 0
         return out
     lo_col, hi_col = arr["lo"], arr["hi"]
-    qlo, qhi = q["lo"], q["hi"]
+    qlo, qhi = np.asarray(q["lo"]), np.asarray(q["hi"])
     k = np.searchsorted(sparse, qlo, side="left")       # sparse[k-1] < qlo <= sparse[k]
-    for j in range(len(q)):
-        kj = int(k[j])
-        start = 0 if kj == 0 else (kj - 1) * step + 1
-        end = min(kj * step + 1, n)
-        i = start + int(np.searchsorted(lo_col[start:end], qlo[j], side="left"))
-        lo_j, hi_j = qlo[j], qhi[j]
-        while i < n and lo_col[i] == lo_j and hi_col[i] < hi_j:
-            i += 1
-        out[j] = i
+    # The leftmost i in [start, end) with lo_col[i] >= qlo (end if none), for every query at once: a
+    # binary search in numpy passes rather than a Python loop per query (28 Nov 2026: tens of millions
+    # of weak-stop lookups).
+    left = np.where(k == 0, 0, (k - 1) * step + 1).astype(np.int64)
+    right = np.minimum(k * step + 1, n).astype(np.int64)
+    while True:
+        active = left < right
+        if not active.any():
+            break
+        mid = (left + right) // 2
+        below = np.zeros(len(q), dtype=bool)
+        below[active] = lo_col[mid[active]] < qlo[active]
+        left = np.where(active & below, mid + 1, left)
+        right = np.where(active & ~below, mid, right)
+    out[:] = left
+    return _past_equal_lows(lo_col, hi_col, qlo, qhi, out)
+
+
+def _past_equal_lows(lo_col, hi_col, qlo, qhi, out):
+    """From the leftmost row with lo >= qlo, step past rows with the same low half and a smaller high
+    half (rare), so the index is searchsorted's on (lo, hi)."""
+    n = len(lo_col)
+    while True:
+        live = np.flatnonzero(out < n)
+        if not len(live):
+            break
+        i = out[live]
+        step_on = (lo_col[i] == qlo[live]) & (hi_col[i] < qhi[live])
+        if not step_on.any():
+            break
+        out[live[step_on]] += 1
     return out
+
+
+def dense_left_index(arr, q):
+    """left_index for an array held in memory: one searchsorted on the low halves, then the same
+    equal-low step. Equals ``np.searchsorted(arr[["lo", "hi"]], q)``."""
+    lo_col, hi_col = arr["lo"], arr["hi"]
+    qlo, qhi = np.asarray(q["lo"]), np.asarray(q["hi"])
+    out = np.searchsorted(lo_col, qlo, side="left").astype(np.int64)
+    return _past_equal_lows(lo_col, hi_col, qlo, qhi, out)
+
+
+# A lookup reads a bucket file whole (sequentially, ~0.4 GB) once it asks this many keys of it: each
+# sparse query touches a few random pages of the memory-mapped file, which at tens of millions of
+# weak-stop queries is dominated by page faults (28 Nov 2026).
+DENSE_MIN_QUERIES = 20000
 
 
 def keys(lo, hi):
@@ -136,10 +173,14 @@ class WideEvalLookup:
                 self.mapped[name] = arr
             arr = self.mapped[name]
             selected = np.flatnonzero(buckets == b)
+            if len(selected) >= DENSE_MIN_QUERIES:
+                arr = np.array(arr)                       # the whole bucket in memory, read once
+                index = dense_left_index(arr, q[selected])
+            else:
+                if name not in self.sparse:
+                    self.sparse[name] = sparse_index(arr)
+                index = left_index(arr, self.sparse[name], q[selected])
             both = arr[["lo", "hi"]]
-            if name not in self.sparse:
-                self.sparse[name] = sparse_index(arr)
-            index = left_index(arr, self.sparse[name], q[selected])
             valid = index < len(both)
             index, selected = index[valid], selected[valid]
             equal = both[index] == q[selected]
