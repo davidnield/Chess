@@ -87,25 +87,16 @@ def _edges(con, path: str, keys: np.ndarray, name: str, positions=None, log=None
             by_bucket.setdefault(k["lo"] % 512, []).append(k)
         order = sorted(by_bucket)
         parts = []
-        # A fresh database per batch, with the caller's settings. One database slows with every
-        # batch it reads (28 Nov 2026, 32-bucket batches of the weak pool: 10, 14, 19, 26, 35, 46 s
-        # on one connection; 10 s each on a new one), and the builder's carries all its collection.
-        import duckdb
-        threads, memory, temp = con.execute("SELECT current_setting('threads'), current_setting('memory_limit'), "
-                                            "current_setting('temp_directory')").fetchone()
-
-        def fresh_db():
-            db = duckdb.connect()
-            db.execute(f"SET threads={int(threads)}; SET memory_limit='{memory}'")
-            if temp:
-                db.execute(f"SET temp_directory='{temp}'")
-            return db
+        # A fresh database per batch, with the caller's settings (sweep.keyed_parquet.FILES_PER_DATABASE:
+        # one database slows with every file it reads), and never the builder's, which carries all its
+        # collection.
+        from sweep.keyed_parquet import fresh_database
         reader = KeyedParquet(path, "parent_hash")
         t0 = time.time()
         try:
             for i in range(0, len(order), WEAK_FETCH_BUCKETS):
                 ks = [k for b in order[i:i + WEAK_FETCH_BUCKETS] for k in by_bucket[b]]
-                fresh = fresh_db()
+                fresh = fresh_database(con)
                 try:
                     rows = reader.fetch(fresh, ks, columns=("parent_hash", "child_hash", "total"),
                                         native_share=WEAK_NATIVE_SHARE)

@@ -118,6 +118,44 @@ class ParallelFetch(unittest.TestCase):
             self.projected(path, keys, ("child_hash", "total"))      # child derived without asking for the parent
             self.projected(path, keys, ("parent_hash", "white_wins"))
 
+    def test_run_parallel_renews_its_database(self):
+        """Job order kept; every job on a cursor of a new database carrying the caller's settings, a
+        new one every FILES_PER_DATABASE jobs; one thread runs on the caller's connection."""
+        with duckdb.connect() as db:
+            db.execute("SET threads=3; SET memory_limit='1GB'")
+            def job(i):
+                def run(cursor):
+                    cursor.execute(f"CREATE TEMP TABLE IF NOT EXISTS seen AS SELECT {i} AS first")
+                    first = cursor.execute("SELECT first FROM seen").fetchone()[0]
+                    threads, memory = cursor.execute("SELECT current_setting('threads'), "
+                                                     "current_setting('memory_limit')").fetchone()
+                    return i, first, int(threads), memory
+                return run
+            with patch.object(kp, "FILES_PER_DATABASE", 4):
+                out = kp.run_parallel(db, [job(i) for i in range(10)], threads=2)
+            self.assertEqual([o[0] for o in out], list(range(10)))
+            mib = lambda v: float(v.split()[0]) * {"KiB": 2**-10, "MiB": 1, "GiB": 2**10}[v.split()[1]]
+            want = mib(db.execute("SELECT current_setting('memory_limit')").fetchone()[0])
+            # the limit reads back rounded to 0.1 of its unit, so a copy is within that of the original
+            self.assertTrue(all(o[2] == 3 and abs(mib(o[3]) - want) <= 0.001 * want for o in out), out)
+            created, real = [], kp.fresh_database
+            def counting(d):
+                created.append(real(d))
+                return created[-1]
+            def probe(i):
+                def run(cursor):
+                    cursor.execute("SELECT 1").fetchall()
+                    return i
+                return run
+            with patch.object(kp, "FILES_PER_DATABASE", 4), patch.object(kp, "fresh_database", counting):
+                self.assertEqual(kp.run_parallel(db, [probe(i) for i in range(10)], threads=2), list(range(10)))
+                self.assertEqual(len(created), 3)                   # renewed every 4 jobs
+                self.assertEqual(kp.run_parallel(db, [probe(0)], threads=1), [0])
+                self.assertEqual(len(created), 3)                   # one thread: the caller's own connection
+            for c in created:                                       # each was closed after its group
+                with self.assertRaises(duckdb.Error):
+                    c.execute("SELECT 1")
+
     def test_a_failing_bucket_still_fails_in_parallel(self):
         data = rows()
         with tempfile.TemporaryDirectory() as td:

@@ -13,24 +13,51 @@ from consumer_keys import PAIR
 FETCH_THREADS = int(__import__("os").environ.get("CHESS_FETCH_THREADS", "8"))
 
 
+# One DuckDB database slows with every parquet file it reads: 32-bucket batches of the weak count pool
+# (256 range files) took 10, 14, 19, 26, 35, 46 s in a row on one connection and 10 s each on a new one
+# (28 Nov 2026). run_parallel therefore reads at most this many files per database.
+FILES_PER_DATABASE = 256
+
+
+def fresh_database(db):
+    """A new in-memory DuckDB database with `db`'s threads, memory limit and temp directory."""
+    import duckdb
+    threads, memory, temp = db.execute("SELECT current_setting('threads'), current_setting('memory_limit'), "
+                                       "current_setting('temp_directory')").fetchone()
+    fresh = duckdb.connect()
+    fresh.execute(f"SET threads={int(threads)}; SET memory_limit='{memory}'")
+    if temp:
+        fresh.execute(f"SET temp_directory='{temp}'")
+    return fresh
+
+
 def run_parallel(db, jobs, threads=None):
     """Run ``job(cursor)`` for each job on up to ``CHESS_FETCH_THREADS`` threads, each on its own DuckDB
-    cursor (same database and settings), and return the results in job order. A pool reader fetches its
-    buckets this way: each bucket's read is independent, and joining them in bucket order makes the
-    result identical to the one-at-a-time loop (27 Nov 2026: a pilot level read ~200 of 365 row groups in
-    every one of 512 buckets, ~30 min per source per level on one core)."""
+    cursor, and return the results in job order. A pool reader fetches its buckets this way: each bucket's
+    read is independent, and joining them in bucket order makes the result identical to the one-at-a-time
+    loop (27 Nov 2026: a pilot level read ~200 of 365 row groups in every one of 512 buckets, ~30 min per
+    source per level on one core). The cursors belong to a new database with `db`'s settings, renewed every
+    FILES_PER_DATABASE jobs (see above); one thread runs the jobs on `db` itself, as before."""
     from concurrent.futures import ThreadPoolExecutor
     n = max(1, min(threads or FETCH_THREADS, len(jobs)))
-    def one(job):
-        cursor = db.cursor()
-        try:
-            return job(cursor)
-        finally:
-            cursor.close()
     if n == 1:
         return [job(db) for job in jobs]
-    with ThreadPoolExecutor(n) as ex:
-        return list(ex.map(one, jobs))
+    results = []
+    for start in range(0, len(jobs), FILES_PER_DATABASE):
+        group = jobs[start:start + FILES_PER_DATABASE]
+        base = fresh_database(db)
+        def one(job, base=base):
+            cursor = base.cursor()
+            try:
+                return job(cursor)
+            finally:
+                cursor.close()
+        try:
+            with ThreadPoolExecutor(min(n, len(group))) as ex:
+                results.extend(ex.map(one, group))
+        finally:
+            base.close()
+    return results
 
 
 def _owned(table):
