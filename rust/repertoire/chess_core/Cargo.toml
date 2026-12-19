@@ -1,0 +1,11 @@
+[package]
+name = "chess_core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Boards, 128-bit position keys and SAN as the stored data spells it"
+
+[dependencies]
+shakmaty.workspace = true
+serde.workspace = true

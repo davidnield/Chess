@@ -1,0 +1,44 @@
+[package]
+name = "keyed_store"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Pools stored for keyed lookup: sorted 128-bit keys in compressed blocks, a memory-mapped block index"
+
+[lib]
+name = "keyed_store"
+path = "src/lib.rs"
+
+[[bin]]
+name = "store-convert"
+path = "src/bin/store_convert.rs"
+
+[[bin]]
+name = "store-convert-file"
+path = "src/bin/store_convert_file.rs"
+
+[[bin]]
+name = "store-bench"
+path = "src/bin/store_bench.rs"
+
+[dependencies]
+chess_core = { path = "../chess_core" }
+anyhow.workspace = true
+rayon.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+memmap2.workspace = true
+zstd.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+
+[[bin]]
+name = "sf-overlay"
+path = "src/bin/sf_overlay.rs"
+
+[[bin]]
+name = "store-sum"
+path = "src/bin/store_sum.rs"
